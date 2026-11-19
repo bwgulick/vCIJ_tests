@@ -52,6 +52,8 @@ COL = {
     "CK":   "#0072B2",   # blue   - this work (Cook's-method lengths)
     "FS":   "#E69F00",   # orange - 3rd-order finite-strain fit to CK
     "4O":   "#D55E00",   # vermillion - 4th-order finite-strain fit (C44 only)
+    "Tay":  "#000000",   # black  - Taylor quadratic C44(P) (extrapolation fig.)
+    "Kat3O": "#56B4E9",  # sky blue - Katahara 3rd-order FS extrap. (matches Kat)
     "poly": "#009E73",   # green  - polycrystalline aggregate (Kpoly / Gpoly)
     "vv0":  "#0072B2",   # blue   - measured V/V0 compression points (this work)
     "ding": "#000000",   # black  - Ding et al. 2007 BM3 reference curve (a line)
@@ -60,7 +62,8 @@ COL = {
 # marker per dataset (shape is a second, redundant cue - helps in greyscale
 # and for viewers who can't separate the hues).  The fits (FS, 4O) and "ding"
 # default to lines so they are drawn as curves, not scattered points.
-MARK = {"CK": "o", "FS": "-", "4O": "--", "poly": "D", "vv0": "o", "ding": "-"}
+MARK = {"CK": "o", "FS": "-", "4O": "--", "Tay": "-.", "Kat3O": ":",
+        "poly": "D", "vv0": "o", "ding": "-"}
 
 # ----------------------------------------------------------------------
 # Editable legend names per dataset.  These are the "base" tags the GUI lets
@@ -70,6 +73,7 @@ MARK = {"CK": "o", "FS": "-", "4O": "--", "poly": "D", "vv0": "o", "ding": "-"}
 # before each render, so renaming a series updates every legend.
 # ----------------------------------------------------------------------
 LABEL = {"CK": "This work", "FS": "3rd-order FS fit", "4O": "4th-order FS fit",
+         "Tay": "Taylor ($C_{44}''$)", "Kat3O": "Katahara 3rd-order FS",
          "poly": "Gulick et al. 2025", "vv0": "This work", "ding": "Ding et al. 2007"}
 
 # ----------------------------------------------------------------------
@@ -320,7 +324,7 @@ def place_legend(ax, handles, labels, fontsize, *,
 #                          banner on another panel of the same figure.
 # ----------------------------------------------------------------------
 LEGEND_MODE = "panel"
-SHARED_KEYS = ("CK", "FS", "4O")
+SHARED_KEYS = ("CK", "FS", "4O", "Tay")
 
 
 def _dedup(pairs):

@@ -28,7 +28,7 @@ resolves to) — that's where `pandas`, `openpyxl`, `scipy`, `matplotlib` and
 |---|---|
 | `py apps/vplot/vplot_gui.py` | main Cij / moduli / V-V0 plotting GUI |
 | `py apps/WaveformPlotter.py` | waveform viewer for .xlsx / .csv |
-| `py apps/Baosheng_PEO.py` | pulse-echo-overlap travel-time measurement |
+| `py apps/Baosheng_PEO.py` | pulse-echo-overlap travel-time measurement (port of B. Li's PEO_2020.exe) |
 | `py apps/plot_digitizer_gui.py` | pull data points off a figure image |
 | `py apps/make_gif_gui.py` | build an animated GIF from an image sequence |
 

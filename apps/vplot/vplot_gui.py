@@ -29,6 +29,7 @@ from matplotlib.backends.backend_tkagg import (
 from matplotlib.colors import is_color_like, to_hex
 
 import vplot_common as vc
+import plot_c44_extrap
 import plot_cij_tri
 import plot_moduli_dual
 import plot_single
@@ -38,6 +39,7 @@ FIGURES = {
     "Cij tri-plot (C11 / C12 / C44) - CK vs FS": plot_cij_tri,
     "Moduli dual (K / GH) - CK vs FS + poly":    plot_moduli_dual,
     "Single element (pick one) - CK vs FS + poly": plot_single,
+    "C44 extrapolation to instability (4O / FS / Taylor)": plot_c44_extrap,
     "V/V0 vs P - data + Ding et al. 2007 (BM3)":   plot_vv0,
 }
 
@@ -47,6 +49,8 @@ FIGURES = {
 CORE_SERIES = [
     ("CK",   "CK (this work)"),
     ("FS",   "FS (3rd-order fit)"),
+    ("Tay",  "Taylor (C44 extrap.)"),
+    ("Kat3O", "Katahara 3O (C44 extrap.)"),
     ("poly", "poly (Kpoly / Gpoly)"),
     ("vv0",  "V/V0 data (this study)"),
     ("ding", "Ding 2007 (BM3 curve)"),

@@ -15,6 +15,8 @@ Features
       figures.
     * Y axis autoscales symmetrically to the max amplitude; X axis (in us) is
       editable.
+    * x / y scale factors multiply the data before plotting (e.g. x scale
+      1e-4 shows 82000-90000 as 8.2-9.0).
     * Save the figure to PNG / PDF / SVG at 300 dpi.
 
 Run:  py WaveformPlotter.py
@@ -105,6 +107,11 @@ class WaveformPlotter(tk.Tk):
         self.ylabel = tk.StringVar(value="Amplitude (mV)")
         self.xmin = tk.DoubleVar(value=0.0)
         self.xmax = tk.DoubleVar(value=1.0)
+        # multipliers applied to the data before plotting (e.g. 1e-4 turns
+        # 82000-90000 into 8.2-9.0). x min/max are in the scaled units.
+        self.xscale = tk.DoubleVar(value=1.0)
+        self.yscale = tk.DoubleVar(value=1.0)
+        self._xscale_cur = 1.0   # x scale the x min/max boxes are expressed in
         self.ypad = tk.DoubleVar(value=1.10)                 # max-abs padding
         self.panel = tk.StringVar(value="(a)")
         self.show_panel = tk.BooleanVar(value=True)
@@ -179,6 +186,16 @@ class WaveformPlotter(tk.Tk):
         ey = ttk.Entry(f_ax, textvariable=self.ylabel, width=14)
         ey.grid(row=3, column=1, columnspan=3, sticky="ew")
         ey.bind("<Return>", lambda ev: self.redraw())
+        ttk.Label(f_ax, text="x scale").grid(row=4, column=0, sticky="e")
+        esx = ttk.Entry(f_ax, textvariable=self.xscale, width=8)
+        esx.grid(row=4, column=1)
+        ttk.Label(f_ax, text="y scale").grid(row=4, column=2, sticky="e")
+        esy = ttk.Entry(f_ax, textvariable=self.yscale, width=8)
+        esy.grid(row=4, column=3)
+        for e in (esx, esy):
+            e.bind("<Return>", lambda ev: self.apply_scale())
+        ttk.Button(f_ax, text="Apply scale", command=self.apply_scale).grid(
+            row=5, column=0, columnspan=4, sticky="ew", pady=(2, 0))
 
         # --- labels ---
         f_lb = ttk.LabelFrame(bar, text="Interface labels (drag on plot)",
@@ -350,12 +367,39 @@ class WaveformPlotter(tk.Tk):
     # ==================================================================
     # drawing
     # ==================================================================
+    @staticmethod
+    def _get_scale(var):
+        """Read a scale factor, falling back to 1 for blank/invalid/zero."""
+        try:
+            s = float(var.get())
+        except (tk.TclError, ValueError):
+            return 1.0
+        return s if s != 0 and np.isfinite(s) else 1.0
+
+    def apply_scale(self):
+        """Apply new x/y multipliers, carrying the x window into the new units."""
+        sx = self._get_scale(self.xscale)
+        self.xscale.set(sx)
+        self.yscale.set(self._get_scale(self.yscale))
+        ratio = sx / self._xscale_cur
+        if ratio != 1.0:
+            try:
+                a = float(self.xmin.get()) * ratio
+                b = float(self.xmax.get()) * ratio
+                self.xmin.set(float(f"{min(a, b):.6g}"))
+                self.xmax.set(float(f"{max(a, b):.6g}"))
+            except (tk.TclError, ValueError):
+                pass
+            self._xscale_cur = sx
+        self.redraw()
+
     def reset_x(self):
         if self.df is None:
             return
-        t = self.df[self.time_col].to_numpy(dtype=float)
-        self.xmin.set(round(float(np.nanmin(t)), 4))
-        self.xmax.set(round(float(np.nanmax(t)), 4))
+        self._xscale_cur = sx = self._get_scale(self.xscale)
+        t = self.df[self.time_col].to_numpy(dtype=float) * sx
+        self.xmin.set(float(f"{np.nanmin(t):.6g}"))
+        self.xmax.set(float(f"{np.nanmax(t):.6g}"))
         self.redraw()
 
     def apply_figsize(self):
@@ -428,8 +472,10 @@ class WaveformPlotter(tk.Tk):
         self.ax.set_ylabel(self.ylabel.get())
 
         if self.df is not None:
-            t = self.df[self.time_col].to_numpy(dtype=float)
-            y = self.df[self.amp_col.get()].to_numpy(dtype=float)
+            t = self.df[self.time_col].to_numpy(dtype=float) \
+                * self._xscale_cur
+            y = self.df[self.amp_col.get()].to_numpy(dtype=float) \
+                * self._get_scale(self.yscale)
             self.line.set_data(t, y)
             self.line.set_color(self.color.get())
 
