@@ -41,6 +41,7 @@ Run:  py Baosheng_PEO.py
 """
 import csv
 import datetime
+import json
 import math
 import os
 import re
@@ -64,6 +65,32 @@ from scipy.interpolate import CubicSpline
 _REPO = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                      os.pardir))
 DEFAULT_CSV = os.path.join(_REPO, "data", "K1246-600bar.csv")
+
+# Settings remembered between launches (machine-local, not in git), stored
+# next to this script like vplot's vplot_state.json.
+_STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "baosheng_peo_state.json")
+
+
+def _load_state():
+    """The remembered settings (a dict; empty if none or unreadable)."""
+    try:
+        with open(_STATE_FILE, "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+        return st if isinstance(st, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_state(changes):
+    """Merge `changes` into the remembered settings."""
+    st = _load_state()
+    st.update(changes)
+    try:
+        with open(_STATE_FILE, "w", encoding="utf-8") as fh:
+            json.dump(st, fh, indent=1)
+    except OSError:
+        pass
 
 N_FFT = 262144        # record buffer and FFT length of the original
 M_RESP = 5001         # tone-burst (response) buffer length
@@ -266,6 +293,35 @@ def load_new_format(path):
         rec = np.array(fields[:nrec * 5], dtype=object).reshape(nrec, 5)
         x, y = _fields_to_float(rec[:, 3]), _fields_to_float(rec[:, 4])
     return Record(path, x, y)
+
+
+def _natural_key(name):
+    return [float(s) if s[0].isdigit() else s.lower()
+            for s in re.findall(r"\d+(?:\.\d+)?|\D+", name)]
+
+
+def file_sequence(path):
+    """The files of path's folder that share its name with a different
+    number, in numeric order (0bar_ux.csv, 20bar_ux.csv, ... 700bar_ux.csv).
+
+    Of the numbers in the name, the one that varies across most files is
+    used.  Without such a sequence: the folder's files with the same
+    extension in natural order.
+    """
+    folder, name = os.path.split(os.path.abspath(path))
+    files = [f for f in os.listdir(folder) if os.path.isfile(os.path.join(folder, f))]
+    best = []
+    for g in re.finditer(r"\d+(?:\.\d+)?", name):
+        pat = re.compile("^" + re.escape(name[:g.start()]) + r"(\d+(?:\.\d+)?)"
+                         + re.escape(name[g.end():]) + "$", re.IGNORECASE)
+        seq = sorted((float(m.group(1)), f) for f in files if (m := pat.match(f)))
+        if len(seq) > len(best):
+            best = seq
+    if len(best) > 1:
+        return [os.path.join(folder, f) for _, f in best]
+    ext = os.path.splitext(name)[1].lower()
+    return [os.path.join(folder, f) for f in
+            sorted((f for f in files if os.path.splitext(f)[1].lower() == ext), key=_natural_key)]
 
 
 def load_suny(path):
@@ -697,7 +753,10 @@ class HPCATDialog(tk.Toplevel):
         n1, n2 = app.gate
         ttk.Label(frm, foreground="gray", justify="left", text=(
             f"Gate {n1 * dtu:.4f} - {n2 * dtu:.4f} us\n"
-            f"Hand overlap {app.delay * dtu * 1000:.3f} ns at {app.sig_label[0]:g} MHz\n"
+            f"Hand overlap {abs(app.delay) * dtu * 1000:.3f} ns at {app.sig_label[0]:g} MHz, "
+            + {"min": "copy inverted: out of phase (minima)",
+               "max": "copy upright: in phase (maxima)",
+               None: "copy at 0: phase from the nearer optimum"}[app._hand_kind()] + "\n"
             f"Optima refined to the Step box: {app.step_samples() * dtu * 1000:g} ns")).grid(
             row=5, column=0, columnspan=2, sticky="w", pady=(6, 0))
         b = ttk.Frame(frm)
@@ -742,7 +801,7 @@ class HPCATWindow(tk.Toplevel):
                    f"{info['from']:g}-{info['to']:g} MHz, step {info['step']:g}, "
                    f"{info['cycles']:g} cycles")
         self.geometry("1150x640")
-        self.kind = tk.StringVar(value=af.hand_kind())
+        self.kind = tk.StringVar(value=info["kind"] or af.hand_kind())
 
         bar = ttk.Frame(self, padding=4)
         bar.pack(side=tk.TOP, fill=tk.X)
@@ -756,6 +815,13 @@ class HPCATWindow(tk.Toplevel):
         ttk.Button(bar, text="Flattest", width=9, command=self.flattest).pack(side=tk.LEFT)
         ttk.Button(bar, text="Save results...", command=self.save).pack(side=tk.RIGHT)
         ttk.Button(bar, text="Apply to overlap", command=self.apply).pack(side=tk.RIGHT, padx=4)
+        ttk.Button(bar, text="Copy τ₀ + error", command=self.copy).pack(side=tk.RIGHT, padx=(12, 4))
+        self.unit = tk.StringVar(value=app.copy_unit)
+        ttk.Combobox(bar, textvariable=self.unit, values=("us", "ns"), state="readonly",
+                     width=4).pack(side=tk.RIGHT)
+        self.copied = ttk.Label(bar, foreground="#006000")
+        self.copied.pack(side=tk.RIGHT, padx=6)
+        self.bind("<Control-c>", lambda e: self.copy())
         self.lbl = ttk.Label(self, font=("Segoe UI", 12, "bold"), padding=(8, 2))
         self.lbl.pack(side=tk.TOP, fill=tk.X)
         self.lbl2 = ttk.Label(self, padding=(8, 0))
@@ -845,25 +911,50 @@ class HPCATWindow(tk.Toplevel):
         self.lbl2.config(text=f"centre slope {cf[0]:+.4f} us·MHz, {len(x0)} frequencies, "
                               f"line {af.offset[kind]:+d} from the hand overlap   |   {sm}")
 
+    def copy(self):
+        """Put "tau0 <tab> error" on the clipboard: one paste into Excel fills
+        two neighbouring cells."""
+        cf = self.af.fit(self.kind.get(), 0)
+        if cf is None:
+            self.copied.config(text="nothing to copy", foreground="#b00000")
+            return
+        unit = self.unit.get()
+        if unit == "ns":
+            text = f"{cf[1] * 1000:.3f}\t{cf[2] * 1000:.3f}"
+        else:
+            text = f"{cf[1]:.6f}\t{cf[2]:.6f}"
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.update()
+        self.copied.config(text="copied " + text.replace("\t", "  ± ") + " " + unit,
+                           foreground="#006000")
+        if unit != self.app.copy_unit:
+            self.app.copy_unit = unit
+            _save_state({"copy_unit": unit})
+
     def apply(self):
         """Set the overlap window's delay to the extrapolated travel time."""
         cf = self.af.fit(self.kind.get(), 0)
         if cf is not None and self.app.sig is not None:
-            self.app._set_delay_us(cf[1])
+            self.app._set_delay_us(self.info["sign"] * cf[1])
             self.app._show_overlap()
 
     def save(self):
         af, kind, info = self.af, self.kind.get(), self.info
         stem = os.path.splitext(os.path.basename(info["file"]))[0]
+        rdir = self.app.results_dir
         p = filedialog.asksaveasfilename(
             parent=self, title="Save HPCAT sweep", defaultextension=".csv",
-            filetypes=[("CSV", "*.csv")], initialdir=self.app.curdir,
+            filetypes=[("CSV", "*.csv")],
+            initialdir=rdir if rdir and os.path.isdir(rdir) else self.app.curdir,
             initialfile=f"{stem}_HPCAT_{info['from']:g}-{info['to']:g}MHz.csv")
         if not p:
             return
         if self.app._is_loaded_file(p):
             messagebox.showerror("Save", "That is the loaded waveform; choose another name.", parent=self)
             return
+        self.app.results_dir = os.path.dirname(p)
+        _save_state({"results_dir": self.app.results_dir})
         cf, lm = af.fit(kind, 0), af.lines_mean(kind)
         lines = {k: dict(zip(af.line(kind, k)[2], af.line(kind, k)[1])) for k in af.LINES}
         with open(p, "w", newline="") as fh:
@@ -914,6 +1005,10 @@ class PEOApp(tk.Tk):
         self.par_step = 0.0
         self.last_file = None        # g_2a0
         self.curdir = os.getcwd()    # CurDir (follows the file dialogs)
+        self.loader = load_new_format     # reader of the loaded file (for file stepping)
+        st = _load_state()
+        self.results_dir = st.get("results_dir")      # last HPCAT results folder
+        self.copy_unit = st.get("copy_unit", "us")    # unit of the HPCAT Copy button
         self.sweep_result = None
         self.busy = False
         self.last_btn = None         # overlap-window button that Enter repeats
@@ -970,6 +1065,9 @@ class PEOApp(tk.Tk):
         mf.add_command(label="mltFile Sweep...", command=self.menu_multi_sweep)
         mf.add_command(label="Auto_Time (original batch)...", command=self.auto_time)
         mf.add_command(label="Change Parameters...", command=self.pardlg.deiconify)
+        mf.add_separator()
+        mf.add_command(label="Previous file in sequence", command=lambda: self.step_file(-1))
+        mf.add_command(label="Next file in sequence", command=lambda: self.step_file(+1))
         mf.add_separator()
         mf.add_command(label="Exit", command=self.destroy)
         mb.add_cascade(label="File", menu=mf)
@@ -1072,6 +1170,12 @@ class PEOApp(tk.Tk):
         btn("Jump Right", self.jump_right, 0, 5)
         btn("Y Up", self.y_up, 0, 6)
         btn("dt", self.enter_delay, 0, 7)
+        nav = ttk.Frame(ctl)
+        nav.grid(row=1, column=0, sticky="ew", padx=1, pady=1)
+        nav.columnconfigure(0, weight=1, uniform="nav")
+        nav.columnconfigure(1, weight=1, uniform="nav")
+        self._btn(nav, "◀ file", lambda: self.step_file(-1)).grid(row=0, column=0, sticky="ew")
+        self._btn(nav, "file ▶", lambda: self.step_file(+1)).grid(row=0, column=1, sticky="ew")
         btn("HPCAT sweep", self.hpcat_sweep, 1, 1)
         ttk.Label(ctl, text="Mouse Position").grid(row=1, column=2, sticky="e", padx=4)
         self.mouse = ttk.Label(ctl, text="", font=("Consolas", 10), anchor="center",
@@ -1128,7 +1232,12 @@ class PEOApp(tk.Tk):
         fn()
 
     def _repeat_last(self, event):
-        if self._typing(event) or self.last_btn is None:
+        if self._typing(event):
+            return
+        if self._sel_done is not None:
+            self._sel_keep()
+            return "break"
+        if self.last_btn is None:
             return
         self.last_btn.invoke()
         return "break"
@@ -1174,7 +1283,7 @@ class PEOApp(tk.Tk):
 
     def _set_status(self, text):
         self.status.config(text=text)
-        self.ov_status.config(text=text)
+        self.ov_status.config(text=text, foreground="")
         self.update_idletasks()
 
     def _ask_open(self, title, types):
@@ -1242,6 +1351,7 @@ class PEOApp(tk.Tk):
             messagebox.showerror("Load error", str(exc))
             return
         self.rec = rec
+        self.loader = loader
         self.sig = None
         self.delay = 0.0
         self.last_file = path
@@ -1256,6 +1366,63 @@ class PEOApp(tk.Tk):
         self._clear_peo()
         self._end()
         self._update_readout()
+
+    def step_file(self, k):
+        """Previous / next file of the loaded file's numbered sequence.
+
+        Loads it, convolves at the same frequency and cycles, and keeps the
+        view (zoom window), delay, copy flip, step and gate, so only the
+        overlap needs touching up.
+        """
+        if self.busy or not self._need_record():
+            return
+        seq = file_sequence(self.rec.path)
+        cur = [os.path.normcase(os.path.abspath(p)) for p in seq]
+        here = os.path.normcase(os.path.abspath(self.rec.path))
+        j = cur.index(here) + k if here in cur else -1
+        if not 0 <= j < len(seq):
+            self._prompt(f"No {'next' if k > 0 else 'previous'} file after "
+                         f"{os.path.basename(self.rec.path)} in this folder.")
+            return
+        path = seq[j]
+        old = self.rec
+        self._begin()
+        try:
+            self._set_status(f"Loading {os.path.basename(path)} ...")
+            rec = self.loader(path)
+        except Exception as exc:
+            self._end()
+            self._prompt(f"Could not load {os.path.basename(path)}: {exc}")
+            return
+        r = old.dt / rec.dt          # sample counts are rescaled if dt changed
+        keep_v0, keep_v1, keep_zoom = self.v0, self.v1, self.zoomk
+        self.rec = rec
+        self.last_file = path
+        self.curdir = os.path.dirname(path)
+        self.title(f"Baosheng_PEO - {path}")
+        lab = self.sig_label
+        if lab is not None:
+            self._set_status(f"Convolving {os.path.basename(path)} at {lab[0]:g} MHz x "
+                             f"{lab[1]:g} cycles ...")
+            ans = convolve_record(rec, lab[0], lab[1], 0.0)
+        else:
+            ans = rec.raw
+        self._show_convolved(ans)
+        self.sig = Signal(as_single(ans), single=True)
+        if abs(r - 1) > 1e-6:
+            self.delay = self.delay * r
+            self.gate = [float(math.floor(g * r)) for g in self.gate]
+            keep_v0, keep_v1 = int(keep_v0 * r), int(keep_v1 * r)
+        self.v0, self.v1, self.zoomk = max(0, keep_v0), min(rec.npts, keep_v1), keep_zoom
+        self._rescale_visible()
+        self.sweep_result = None
+        self._draw_raw()
+        self._end()
+        if self.gate[1] - self.gate[0] >= 10:
+            self._shade_gate()
+        self.redraw()
+        self._show_overlap()
+        self._set_status(f"{os.path.basename(path)}  ({j + 1} of {len(seq)})")
 
     # ------------------------------------------------------------------
     # convolve
@@ -1637,14 +1804,21 @@ class PEOApp(tk.Tk):
         if self.busy or not self._need_signal():
             return
         if self.sig_label is None:
-            messagebox.showinfo("HPCAT sweep", "Convolve at a frequency first (Cycles > 0).",
-                                parent=self.ov)
+            self._prompt("HPCAT sweep: convolve at a frequency first (Cycles > 0).")
             return
-        if self.delay <= 0:
-            messagebox.showinfo("HPCAT sweep", "Overlap the second echo onto the first by hand "
-                                "first; the sweep starts from that overlap.", parent=self.ov)
+        if self.delay == 0:
+            self._prompt("HPCAT sweep: overlap the two echoes by hand first (Shift / Jump); "
+                         "the sweep starts from that overlap.")
             return
         self._select_region(self._hpcat_ask)
+
+    def _hand_kind(self):
+        """Optima matching the hand overlap: a copy flipped with Y-Down was
+        matched out of phase (minima of the overlap), an upright copy in
+        phase (maxima).  None when the copy is scaled to 0."""
+        if self.copy_scale < 0:
+            return "min"
+        return "max" if self.copy_scale > 0 else None
 
     def _hpcat_ask(self):
         self.hp_cycles.set(f"{self.sig_label[1]:g}")
@@ -1659,6 +1833,12 @@ class PEOApp(tk.Tk):
         freqs = [round(fr + k * step, 9) for k in range(nf)]
         n1, n2 = self.gate
         d = self.delay
+        sign = 1 if d > 0 else -1
+        if d < 0:
+            # copy moved right (negative delay): the region marks the later
+            # echo, so move it onto the earlier one and measure forward
+            n1, n2 = float(math.floor(n1 + d)), float(math.floor(n2 + d))
+            d = -d
         st = self.step_samples()
         opt = {"max": [], "min": []}
         self._begin()
@@ -1676,25 +1856,53 @@ class PEOApp(tk.Tk):
             self._end()
         af = ArrowFit(freqs, opt, d * self._dt_us(), self.sig_label[0])
         info = {"file": self.rec.path, "from": fr, "to": to, "step": step, "cycles": cyc,
-                "measure": measure, "n1": n1, "n2": n2, "dt_us": self._dt_us(),
+                "measure": measure, "n1": n1, "n2": n2, "dt_us": self._dt_us(), "sign": sign,
+                "kind": self._hand_kind(),
                 "step_ns": st * self._dt_us() * 1000}
         HPCATWindow(self, af, info)
         self._set_status(f"HPCAT sweep: {nf} frequencies")
 
     def _select_region(self, done):
         """Let the user drag across (or click the two ends of) a region on
-        either plot of the overlap window; then set the gate and call done()."""
+        either plot of the overlap window; then set the gate and call done().
+        With a gate already set, Enter keeps it."""
         self._sel_done = done
         self._sel_x0 = None
         self._sel_first = None
-        self._clear_gate()
         self._sel_clear_art()
         self._show_overlap()
-        self._prompt("Drag across the overlap region on either plot, or click its start "
-                     "and then its end.   Esc cancels.")
+        if self.gate[1] - self.gate[0] >= 10:
+            self._shade_gate()
+            self._prompt("Press Enter to keep the shaded region, or drag across a new one "
+                         "(or click its start and end).   Esc cancels.")
+        else:
+            self._clear_gate()
+            self._prompt("Drag across the overlap region on either plot, or click its start "
+                         "and then its end.   Esc cancels.")
+
+    def _shade_gate(self):
+        self._clear_gate()
+        lo, hi = (g * self._dt_us() for g in self.gate)
+        for ax in (self.ax_top, self.ax_bot):
+            self.gate_art.append(ax.axvspan(lo, hi, color=GATE, alpha=0.10, lw=0))
+        self.cv_top.draw_idle()
+        self.cv_bot.draw_idle()
+
+    def _sel_keep(self):
+        """Enter during region selection: keep the current gate."""
+        if self.gate[1] - self.gate[0] < 10:
+            return
+        done = self._sel_done
+        self._sel_done = None
+        self._sel_x0 = self._sel_first = None
+        self._sel_clear_art()
+        self._prompt("")
+        done()
 
     def _prompt(self, text):
         self.ov_status.config(text=text, foreground="#b00000" if text else "")
+        if text:
+            self.bell()
 
     def _sel_clear_art(self):
         for a in self._sel_art:
@@ -1746,13 +1954,12 @@ class PEOApp(tk.Tk):
         n1 = float(math.floor(lo / self._dt_us()))
         n2 = float(math.floor(hi / self._dt_us()))
         if n2 - n1 < 10:
-            messagebox.showinfo("Region", "That region is too narrow.", parent=self.ov)
+            self._sel_done = done
+            self._prompt("That region is too narrow - drag across the overlap region again.   "
+                         "Esc cancels.")
             return
         self.gate = [n1, n2]
-        for ax in (self.ax_top, self.ax_bot):
-            self.gate_art.append(ax.axvspan(lo, hi, color=GATE, alpha=0.10, lw=0))
-        self.cv_top.draw_idle()
-        self.cv_bot.draw_idle()
+        self._shade_gate()
         self._update_readout()
         done()
 

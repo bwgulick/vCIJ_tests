@@ -16,3 +16,5 @@ docs/*.txt
 
 # vplot GUI remembers the last-browsed workbook here (machine-local path)
 apps/vplot/vplot_state.json
+# Baosheng_PEO remembers its last results folder and copy unit here (machine-local)
+apps/baosheng_peo_state.json
