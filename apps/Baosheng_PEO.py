@@ -791,7 +791,10 @@ class HPCATWindow(tk.Toplevel):
     Left: SonicPy's arrow plot - the overlap optima against 1/f, the centre
     line in red, the fitted lines extrapolated to 1/f = 0.  Right: the
     centre line's travel time against frequency.  Clicking an optimum on the
-    left moves the centre line onto it at that frequency.
+    left moves the centre line onto it at that frequency.  Clicking a point
+    on the right picks it: its frequency and travel time (the same number as
+    the saved CSV's line+0 column) are shown and copied, and the Left/Right
+    arrow keys step the pick to the neighbouring frequencies.
     """
 
     def __init__(self, app, af, info):
@@ -822,6 +825,9 @@ class HPCATWindow(tk.Toplevel):
         self.copied = ttk.Label(bar, foreground="#006000")
         self.copied.pack(side=tk.RIGHT, padx=6)
         self.bind("<Control-c>", lambda e: self.copy())
+        self.pick = None                 # frequency of the picked centre-line point
+        self.bind("<Left>", lambda e: self.step_pick(-1))
+        self.bind("<Right>", lambda e: self.step_pick(+1))
         self.lbl = ttk.Label(self, font=("Segoe UI", 12, "bold"), padding=(8, 2))
         self.lbl.pack(side=tk.TOP, fill=tk.X)
         self.lbl2 = ttk.Label(self, padding=(8, 0))
@@ -846,10 +852,21 @@ class HPCATWindow(tk.Toplevel):
 
     def on_click(self, ev):
         """Left-click an optimum in the arrow plot: the centre line takes it
-        at that frequency."""
-        if ev.inaxes is not self.ax1 or ev.button != 1 or ev.xdata is None:
+        at that frequency.  Left-click the right plot: pick that point."""
+        if ev.button != 1 or ev.xdata is None:
             return
         if self.cv.toolbar is not None and self.cv.toolbar.mode:
+            return
+        if ev.inaxes is self.ax2:
+            _, y0, f0 = self.af.line(self.kind.get(), 0)
+            if len(f0):
+                px = self.ax2.transData.transform(np.column_stack([f0, y0 * 1000]))
+                j = int(np.argmin(np.hypot(px[:, 0] - ev.x, px[:, 1] - ev.y)))
+                self.pick = float(f0[j])
+                self.draw()
+                self.copy_pick()
+            return
+        if ev.inaxes is not self.ax1:
             return
         af, kind = self.af, self.kind.get()
         best = None
@@ -893,6 +910,20 @@ class HPCATWindow(tk.Toplevel):
         if cf is not None:
             ax2.axhline(cf[1] * 1000, ls="--", color="C0", label=f"1/f -> 0: {cf[1] * 1000:.3f} ns")
         ax2.axhline(af.t_hand * 1000, ls=":", color="gray", label="hand overlap")
+        pk = self._picked()
+        if pk is not None:
+            fp, tp = pk
+            ring = dict(ms=13, mfc="none", mec="k", mew=1.6, zorder=5)
+            ax2.plot([fp], [tp * 1000], "o", **ring)
+            ax.plot([1 / fp], [tp * 1000], "o", **ring)
+            (xa, xb), (ya, yb) = ax2.get_xlim(), ax2.get_ylim()
+            right = (fp - xa) > 0.7 * (xb - xa)            # keep the label inside the axes
+            high = (tp * 1000 - ya) > 0.6 * (yb - ya)
+            ax2.annotate(f"{fp:g} MHz\n{tp * 1000:.3f} ns", (fp, tp * 1000),
+                         xytext=(-14 if right else 14, -36 if high else 14),
+                         ha="right" if right else "left",
+                         textcoords="offset points", fontsize=9,
+                         bbox=dict(boxstyle="round", fc="white", ec="0.6"), zorder=6)
         ax2.set_xlabel("frequency (MHz)")
         ax2.set_ylabel("travel time (ns)")
         ax2.set_title("Centre line vs frequency")
@@ -910,6 +941,39 @@ class HPCATWindow(tk.Toplevel):
               f"{lm[2]} lines" if lm else "")
         self.lbl2.config(text=f"centre slope {cf[0]:+.4f} us·MHz, {len(x0)} frequencies, "
                               f"line {af.offset[kind]:+d} from the hand overlap   |   {sm}")
+
+    def _picked(self):
+        """(frequency MHz, travel time us) of the picked point on the current
+        centre line, or None."""
+        if self.pick is None:
+            return None
+        _, y0, f0 = self.af.line(self.kind.get(), 0)
+        hit = np.flatnonzero(np.isclose(f0, self.pick))
+        return (float(f0[hit[0]]), float(y0[hit[0]])) if hit.size else None
+
+    def step_pick(self, dk):
+        """Left/Right arrow: move the pick to the neighbouring frequency."""
+        _, _, f0 = self.af.line(self.kind.get(), 0)
+        if self.pick is None or not len(f0):
+            return
+        j = int(np.argmin(np.abs(f0 - self.pick)))
+        self.pick = float(f0[min(max(j + dk, 0), len(f0) - 1)])
+        self.draw()
+        self.copy_pick()
+
+    def copy_pick(self):
+        """Copy the picked point's travel time and show it in the bar."""
+        pk = self._picked()
+        if pk is None:
+            return
+        fp, tp = pk
+        unit = self.unit.get()
+        text = f"{tp * 1000:.3f}" if unit == "ns" else f"{tp:.6f}"
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.update()
+        self.copied.config(text=f"{fp:g} MHz: {tp:.6f} us = {tp * 1000:.3f} ns  (copied {text} {unit})",
+                           foreground="#004080")
 
     def copy(self):
         """Put "tau0 <tab> error" on the clipboard: one paste into Excel fills
