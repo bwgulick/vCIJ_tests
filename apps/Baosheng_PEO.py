@@ -794,7 +794,9 @@ class HPCATWindow(tk.Toplevel):
     left moves the centre line onto it at that frequency.  Clicking a point
     on the right picks it: its frequency and travel time (the same number as
     the saved CSV's line+0 column) are shown and copied, and the Left/Right
-    arrow keys step the pick to the neighbouring frequencies.
+    arrow keys step the pick to the neighbouring frequencies.  The Range
+    boxes give the minimum and maximum centre-line travel time between two
+    frequencies: marked on both plots, shown, copied and saved in the CSV.
     """
 
     def __init__(self, app, af, info):
@@ -824,11 +826,33 @@ class HPCATWindow(tk.Toplevel):
                      width=4).pack(side=tk.RIGHT)
         self.copied = ttk.Label(bar, foreground="#006000")
         self.copied.pack(side=tk.RIGHT, padx=6)
-        self.bind("<Control-c>", lambda e: self.copy())
+        # keys typed into the Range boxes are left to the boxes
+        self.bind("<Control-c>", lambda e: None if self._in_entry(e) else self.copy())
         self.pick = None                 # frequency of the picked centre-line point
-        self.bind("<Left>", lambda e: self.step_pick(-1))
-        self.bind("<Right>", lambda e: self.step_pick(+1))
-        self.lbl = ttk.Label(self, font=("Segoe UI", 12, "bold"), padding=(8, 2))
+        self.bind("<Left>", lambda e: None if self._in_entry(e) else self.step_pick(-1))
+        self.bind("<Right>", lambda e: None if self._in_entry(e) else self.step_pick(+1))
+
+        bar2 = ttk.Frame(self, padding=(4, 0, 4, 2))
+        bar2.pack(side=tk.TOP, fill=tk.X)
+        self.rng = None                  # (lo, hi) MHz of the min/max range
+        self.r_from = tk.StringVar(value=f"{info['from']:g}")
+        self.r_to = tk.StringVar(value=f"{info['to']:g}")
+        ttk.Label(bar2, text="Range").pack(side=tk.LEFT)
+        for i, var in enumerate((self.r_from, self.r_to)):
+            if i:
+                ttk.Label(bar2, text="to").pack(side=tk.LEFT, padx=3)
+            e = ttk.Entry(bar2, textvariable=var, width=7)
+            e.pack(side=tk.LEFT)
+            e.bind("<Return>", lambda ev: self.find_range())
+            e.bind("<KP_Enter>", lambda ev: self.find_range())
+        ttk.Label(bar2, text="MHz").pack(side=tk.LEFT, padx=(3, 0))
+        ttk.Button(bar2, text="Min / Max", command=self.find_range).pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Button(bar2, text="Copy min + max", command=self.copy_range).pack(side=tk.LEFT, padx=(4, 0))
+        ttk.Button(bar2, text="Clear", width=6, command=self.clear_range).pack(side=tk.LEFT)
+        self.rng_lbl = ttk.Label(bar2)
+        self.rng_lbl.pack(side=tk.LEFT, padx=8)
+
+        self.lbl =ttk.Label(self, font=("Segoe UI", 12, "bold"), padding=(8, 2))
         self.lbl.pack(side=tk.TOP, fill=tk.X)
         self.lbl2 = ttk.Label(self, padding=(8, 0))
         self.lbl2.pack(side=tk.TOP, fill=tk.X)
@@ -910,6 +934,17 @@ class HPCATWindow(tk.Toplevel):
         if cf is not None:
             ax2.axhline(cf[1] * 1000, ls="--", color="C0", label=f"1/f -> 0: {cf[1] * 1000:.3f} ns")
         ax2.axhline(af.t_hand * 1000, ls=":", color="gray", label="hand overlap")
+        mm = self._range_minmax()
+        if self.rng is not None:
+            lo, hi = self.rng
+            fa, fb = float(np.min(af.freqs)), float(np.max(af.freqs))
+            if hi >= fa and lo <= fb:                # shade only inside the sweep
+                ax2.axvspan(max(lo, fa), min(hi, fb), color="C2", alpha=0.10, zorder=0)
+        if mm is not None:
+            (fmin, tmin), (fmax, tmax), _ = mm
+            for (fq, tq, mk, lab) in ((fmin, tmin, "v", "range min"), (fmax, tmax, "^", "range max")):
+                ax2.plot([fq], [tq * 1000], mk, ms=11, color="C2", mec="k", zorder=4, label=lab)
+                ax.plot([1 / fq], [tq * 1000], mk, ms=11, color="C2", mec="k", zorder=4)
         pk = self._picked()
         if pk is not None:
             fp, tp = pk
@@ -930,6 +965,18 @@ class HPCATWindow(tk.Toplevel):
         ax2.legend(loc="best", fontsize=8)
         self.cv.draw_idle()
 
+        if self.rng is None:
+            self.rng_lbl.config(text="")
+        elif mm is None:
+            self.rng_lbl.config(text=f"no centre-line points in {self.rng[0]:g}-{self.rng[1]:g} MHz",
+                                foreground="#b00000")
+        else:
+            (fmin, tmin), (fmax, tmax), n = mm
+            self.rng_lbl.config(
+                text=f"min {tmin * 1000:.3f} ns at {fmin:g} MHz   max {tmax * 1000:.3f} ns at "
+                     f"{fmax:g} MHz   spread {(tmax - tmin) * 1000:.3f} ns   ({n} frequencies)",
+                foreground="#006040")
+
         if cf is None:
             self.lbl.config(text="Fewer than 3 frequencies on the centre line - no fit.")
             self.lbl2.config(text="")
@@ -941,6 +988,66 @@ class HPCATWindow(tk.Toplevel):
               f"{lm[2]} lines" if lm else "")
         self.lbl2.config(text=f"centre slope {cf[0]:+.4f} us·MHz, {len(x0)} frequencies, "
                               f"line {af.offset[kind]:+d} from the hand overlap   |   {sm}")
+
+    @staticmethod
+    def _in_entry(ev):
+        return isinstance(ev.widget, (tk.Entry, ttk.Entry))
+
+    def _range_minmax(self):
+        """((f, t) of the minimum, (f, t) of the maximum, count) of the centre
+        line's travel times within the Range, in MHz and us, or None."""
+        if self.rng is None:
+            return None
+        _, y0, f0 = self.af.line(self.kind.get(), 0)
+        lo, hi = self.rng
+        m = (f0 >= lo - 1e-9) & (f0 <= hi + 1e-9)
+        if not m.any():
+            return None
+        f, y = f0[m], y0[m]
+        i, j = int(np.argmin(y)), int(np.argmax(y))
+        return (float(f[i]), float(y[i])), (float(f[j]), float(y[j])), int(m.sum())
+
+    def find_range(self):
+        """Min / Max button: mark and copy the extremes within the Range."""
+        try:
+            lo, hi = sorted(float(v.get()) for v in (self.r_from, self.r_to))
+        except ValueError:
+            self.rng_lbl.config(text="Range From and To must be numbers", foreground="#b00000")
+            return
+        self.rng = (lo, hi)
+        self.draw()
+        self.copy_range()
+
+    def copy_range(self):
+        """Put "min <tab> max" of the Range on the clipboard in the chosen
+        unit: one paste into Excel fills two neighbouring cells."""
+        try:
+            boxes = tuple(sorted(float(v.get()) for v in (self.r_from, self.r_to)))
+        except ValueError:
+            boxes = None
+        if self.rng is None or boxes != self.rng:
+            self.find_range()            # boxes changed since Min / Max: redo, then copy
+            return
+        mm = self._range_minmax()
+        if mm is None:
+            self.copied.config(text="nothing to copy", foreground="#b00000")
+            return
+        (_, tmin), (_, tmax), _ = mm
+        unit = self.unit.get()
+        text = (f"{tmin * 1000:.3f}\t{tmax * 1000:.3f}" if unit == "ns"
+                else f"{tmin:.6f}\t{tmax:.6f}")
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.update()
+        self.copied.config(text="copied min, max " + text.replace("\t", ", ") + " " + unit,
+                           foreground="#006040")
+        if unit != self.app.copy_unit:
+            self.app.copy_unit = unit
+            _save_state({"copy_unit": unit})
+
+    def clear_range(self):
+        self.rng = None
+        self.draw()
 
     def _picked(self):
         """(frequency MHz, travel time us) of the picked point on the current
@@ -1034,6 +1141,11 @@ class HPCATWindow(tk.Toplevel):
                 w.writerow(["# tau0_us", cf[1], "stderr_us", cf[2], "slope_us_MHz", cf[0]])
             if lm is not None:
                 w.writerow(["# sonicpy_mean_lines_us", lm[0], "std_us", lm[1], "n_lines", lm[2]])
+            mm = self._range_minmax()
+            if mm is not None:
+                (fmin, tmin), (fmax, tmax), n = mm
+                w.writerow(["# range_MHz", self.rng[0], self.rng[1], "min_us", tmin, "at_MHz", fmin,
+                            "max_us", tmax, "at_MHz", fmax, "n_freqs", n])
             w.writerow(["freq_MHz", "inv_freq_per_MHz"] + [f"line{k:+d}_us" for k in af.LINES])
             for f in af.freqs:
                 w.writerow([f, 1 / f] + [lines[k].get(f, "") for k in af.LINES])
